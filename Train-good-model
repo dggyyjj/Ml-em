@@ -1,0 +1,1211 @@
+import numpy as np
+import tensorflow as tf
+import time
+import os
+
+from sklearn.decomposition import PCA
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split
+
+# =====================
+
+# CONFIG - ANTI-OVERFITTING FOCUSED
+
+# =====================
+
+PCA_COMPONENTS = 300  
+FINAL_FEATURES = 200  
+BATCH_SIZE = 256  
+EPOCHS = 40  
+LR = 4e-4  
+SUBSET_FOR_KEYCHECK = 20000  
+AUG_NOISE_STD = 0.02  
+AUG_SCALE_MIN, AUG_SCALE_MAX = 0.90, 1.10  
+ATTN_HEADS = 2  
+ATTN_KEY_DIM = 16
+
+# List of files to load - make sure the files exist!
+
+DATA_FILES = [
+“S2_K3_10k_L00.npz”,
+“S2_K3_10k_L01.npz”,
+“S2_K3_10k_L02.npz”,
+“S2_K3_10k_L03.npz”,
+“S2_K3_10k_L04.npz”,
+“S2_K3_10k_L05.npz”,
+“S2_K3_10k_L06.npz”,
+“S2_K3_10k_L07.npz”
+]
+
+print(“🔄 Starting IMPROVED TEMPLATE ATTACK pipeline…”)
+print(“🎯 Focus: Anti-overfitting measures + Enhanced Diagnostics”)
+t0 = time.time()
+
+# =====================
+
+# SEED + TF SETUP
+
+# =====================
+
+np.random.seed(42)
+tf.random.set_seed(42)
+print(“✅ Seeds set”)
+
+gpus = tf.config.list_physical_devices(‘GPU’)
+if gpus:
+try:
+for g in gpus:
+tf.config.experimental.set_memory_growth(g, True)
+print(f”✅ GPU(s) detected: {len(gpus)}”)
+except Exception as e:
+print(“⚠️ Could not set memory growth:”, e)
+
+# =====================
+
+# DIAGNOSTIC: Data Quality Assessment
+
+# =====================
+
+def analyze_data_quality(traces, plaintexts, key_bytes):
+“”“Analyzes data quality and provides recommendations”””
+print(”\n📊 DATA QUALITY ANALYSIS:”)
+
+```
+# 1. Check dataset size
+n_samples, n_points = traces.shape
+print(f"   Dataset size: {n_samples:,} samples × {n_points:,} points")
+
+if n_samples < 50000:
+    print("   ⚠️  SMALL DATASET: Consider ensemble methods or more regularization")
+elif n_samples < 100000:
+    print("   🔄 MEDIUM DATASET: Good for current approach")
+else:
+    print("   ✅ LARGE DATASET: Can handle more complex models")
+
+# 2. Check Signal-to-Noise Ratio
+mean_signal = np.mean(np.abs(traces))
+noise_estimate = np.mean(np.std(traces, axis=0))
+snr_estimate = mean_signal / (noise_estimate + 1e-8)
+
+print(f"   Estimated SNR: {snr_estimate:.2f}")
+if snr_estimate < 2:
+    print("   🚨 LOW SNR: Strong augmentation + ensemble recommended")
+elif snr_estimate < 5:
+    print("   ⚠️  MEDIUM SNR: Moderate augmentation needed")
+else:
+    print("   ✅ HIGH SNR: Can use simpler models")
+
+# 3. Check plaintext diversity
+pt_entropy = []
+for byte_pos in range(plaintexts.shape[1]):
+    unique_vals = len(np.unique(plaintexts[:, byte_pos]))
+    entropy = unique_vals / 256.0
+    pt_entropy.append(entropy)
+
+avg_entropy = np.mean(pt_entropy)
+print(f"   Plaintext diversity: {avg_entropy:.3f} (1.0 = perfect)")
+if avg_entropy < 0.8:
+    print("   ⚠️  LOW DIVERSITY: May need more diverse training data")
+
+# 4. Check correlation between points
+sample_points = min(1000, n_points)
+sample_idx = np.random.choice(n_points, sample_points, replace=False)
+corr_matrix = np.corrcoef(traces[:1000, sample_idx].T)  # on 1000 samples
+high_corr = np.sum(np.abs(corr_matrix) > 0.8) - sample_points  # minus diagonal
+
+print(f"   High correlations: {high_corr}/{sample_points*(sample_points-1)//2} pairs")
+if high_corr > sample_points * 0.1:
+    print("   📈 HIGH REDUNDANCY: PCA will be very effective")
+    return "high_redundancy"
+elif high_corr > sample_points * 0.05:
+    print("   🔄 MEDIUM REDUNDANCY: PCA moderately effective")
+    return "medium_redundancy"
+else:
+    print("   ✅ LOW REDUNDANCY: Feature selection more important than PCA")
+    return "low_redundancy"
+```
+
+# =====================
+
+# LOAD MULTIPLE DATA FILES WITH ENHANCED DIAGNOSTICS
+
+# =====================
+
+def load_multiple_files(file_list):
+“””
+Loads multiple .npz files and combines them
+Ensures all files have the same key + advanced analysis
+“””
+print(“🔄 Loading and validating data files…”)
+
+```
+all_traces = []
+all_plaintexts = []
+reference_key = None
+file_stats = []
+
+loaded_files = 0
+for filename in file_list:
+    if not os.path.exists(filename):
+        print(f"❌ File {filename} NOT FOUND - this will reduce data diversity!")
+        continue
+        
+    print(f"   Loading {filename}...")
+    try:
+        data = np.load(filename)
+        
+        traces = data['power_trace']
+        plaintext = data['plain_text'] 
+        key = data['key']
+        
+        # Check key consistency
+        if reference_key is None:
+            reference_key = key.copy()
+        elif not np.array_equal(key, reference_key):
+            print(f"⚠️ Warning: {filename} has different key, skipping...")
+            continue
+        
+        # Analysis for current file
+        file_snr = np.mean(np.abs(traces)) / np.mean(np.std(traces, axis=0))
+        file_pt_diversity = len(np.unique(plaintext.flatten())) / (plaintext.size)
+        
+        file_stats.append({
+            'filename': filename,
+            'samples': traces.shape[0],
+            'snr': file_snr,
+            'pt_diversity': file_pt_diversity
+        })
+            
+        all_traces.append(traces)
+        all_plaintexts.append(plaintext)
+        loaded_files += 1
+        print(f"      ✅ Loaded: traces={traces.shape}, SNR≈{file_snr:.2f}, PT_div≈{file_pt_diversity:.3f}")
+        
+    except Exception as e:
+        print(f"❌ Error loading {filename}: {e}")
+        continue
+
+if loaded_files == 0:
+    raise ValueError("No valid data files found! Check file paths.")
+
+# Data quality statistics
+print(f"\n📊 DATA FILES QUALITY SUMMARY:")
+avg_snr = np.mean([s['snr'] for s in file_stats])
+snr_std = np.std([s['snr'] for s in file_stats])
+avg_diversity = np.mean([s['pt_diversity'] for s in file_stats])
+
+print(f"   Files loaded: {loaded_files}/8")
+print(f"   Average SNR: {avg_snr:.2f} ± {snr_std:.2f}")
+print(f"   Average PT diversity: {avg_diversity:.3f}")
+
+# Recommendations based on file quality
+if loaded_files < 4:
+    print(f"   🚨 WARNING: Only {loaded_files} files - HIGH OVERFITTING RISK!")
+    print("   📋 RECOMMENDATIONS:")
+    print("      - Use stronger regularization (L2=1e-2)")
+    print("      - Increase dropout to 0.5+")
+    print("      - Consider ensemble of 5+ models")
+    print("      - Use more aggressive early stopping")
+    
+if snr_std > avg_snr * 0.3:
+    print("   ⚠️  HIGH SNR VARIANCE between files")
+    print("   📋 RECOMMENDATION: Use adaptive augmentation per batch")
+    
+# Combine all data
+combined_traces = np.vstack(all_traces)
+combined_plaintexts = np.vstack(all_plaintexts)
+
+print(f"\n✅ Combined data from {loaded_files} files:")
+print(f"   Total traces: {combined_traces.shape}")
+print(f"   Total plaintexts: {combined_plaintexts.shape}")
+print(f"   Key: {reference_key.shape}")
+
+return combined_traces, combined_plaintexts, reference_key, loaded_files
+```
+
+# Load the data
+
+traces, plain_text, key_bytes, num_files = load_multiple_files(DATA_FILES)
+
+# Assess data quality
+
+data_characteristic = analyze_data_quality(traces, plain_text, key_bytes)
+
+# AES SBox
+
+sbox = np.array([
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+], dtype=np.uint8)
+
+# =====================
+
+# LABELS: SBOX(PT ^ KEY)
+
+# =====================
+
+def get_sbox_labels(plain_text, key_bytes, sbox):
+“””
+prob_list: list of 16 arrays, each shape (M, 256) = P(SBoxOut = v | sample)
+plaintext_subset: (M, 16) uint8
+returns: recovered key bytes (16,)
+“””
+N = plain_text.shape[0]
+num_bytes = len(key_bytes)
+labels = np.zeros((N, num_bytes), dtype=np.uint8)
+for i in range(N):
+labels[i] = sbox[plain_text[i] ^ key_bytes]
+return labels
+
+print(“🔄 Generating labels…”)
+labels = get_sbox_labels(plain_text, key_bytes, sbox)
+print(f”✅ Labels: {labels.shape}”)
+
+# Check label balance
+
+print(”\n📊 LABEL BALANCE ANALYSIS:”)
+for byte_pos in range(min(4, labels.shape[1])):  # Check first 4 bytes
+unique, counts = np.unique(labels[:, byte_pos], return_counts=True)
+entropy = len(unique) / 256.0
+balance_score = 1 - np.std(counts) / np.mean(counts)  # 1 = perfectly balanced
+print(f”   Byte {byte_pos}: {len(unique)} unique values, balance={balance_score:.3f}”)
+if balance_score < 0.8:
+print(f”      ⚠️  Imbalanced - consider stratified sampling”)
+
+# =====================
+
+# ENHANCED TRAIN/TEST SPLIT WITH DIAGNOSTICS
+
+# =====================
+
+print(”\n🔄 Creating balanced train/test split…”)
+
+# Create stratification based on multiple parallel bytes
+
+stratify_key = np.sum(labels[:, [0, 4, 8, 12]], axis=1) % 10  # 10 balanced groups
+
+# Proper split: 60% train, 15% validation, 25% final test
+
+X_temp, X_test, y_temp, y_test, pt_temp, pt_test, strat_temp, strat_test = train_test_split(
+traces, labels, plain_text, stratify_key,
+test_size=0.25,
+random_state=42,
+stratify=stratify_key
+)
+
+X_train, X_val, y_train, y_val, pt_train, pt_val = train_test_split(
+X_temp, y_temp, pt_temp,
+test_size=0.2,  # 0.2 * 0.75 = 0.15 of total
+random_state=42,
+stratify=strat_temp
+)
+
+print(f”✅ Balanced data split completed:”)
+print(f”   Train: {X_train.shape[0]:,} samples ({X_train.shape[0]/len(traces)*100:.1f}%)”)
+print(f”   Val:   {X_val.shape[0]:,} samples ({X_val.shape[0]/len(traces)*100:.1f}%)”)
+print(f”   Test:  {X_test.shape[0]:,} samples ({X_test.shape[0]/len(traces)*100:.1f}%)”)
+
+# Split quality analysis
+
+print(”\n📊 SPLIT QUALITY ANALYSIS:”)
+train_diversity = len(np.unique(pt_train.flatten())) / pt_train.size
+val_diversity = len(np.unique(pt_val.flatten())) / pt_val.size
+test_diversity = len(np.unique(pt_test.flatten())) / pt_test.size
+
+print(f”   Train plaintext diversity: {train_diversity:.3f}”)
+print(f”   Val plaintext diversity: {val_diversity:.3f}”)
+print(f”   Test plaintext diversity: {test_diversity:.3f}”)
+
+if abs(train_diversity - val_diversity) > 0.05:
+print(”   ⚠️  Diversity mismatch between train/val - check stratification”)
+
+# =====================
+
+# ADAPTIVE PREPROCESSING BASED ON DATA CHARACTERISTICS
+
+# =====================
+
+print(”\n🔄 Adaptive preprocessing based on data analysis…”)
+tp0 = time.time()
+
+# Adjust preprocessing according to data characteristics
+
+if data_characteristic == “high_redundancy”:
+print(”   🎯 HIGH REDUNDANCY detected - optimizing for PCA”)
+PCA_COMPONENTS = min(PCA_COMPONENTS, int(X_train.shape[1] * 0.15))  # more aggressive
+feature_selection_strength = “light”
+elif data_characteristic == “low_redundancy”:
+print(”   🎯 LOW REDUNDANCY detected - optimizing for feature selection”)
+PCA_COMPONENTS = min(PCA_COMPONENTS, int(X_train.shape[1] * 0.4))   # less aggressive
+feature_selection_strength = “strong”
+else:
+print(”   🎯 MEDIUM REDUNDANCY detected - balanced approach”)
+feature_selection_strength = “medium”
+
+# Standardize traces - fit only on train!
+
+print(”   Standardizing traces…”)
+scaler = StandardScaler(with_mean=True, with_std=True)
+X_train_std = scaler.fit_transform(X_train)
+X_val_std = scaler.transform(X_val)
+X_test_std = scaler.transform(X_test)
+
+# 1) Adaptive PCA
+
+print(f”   PCA to {PCA_COMPONENTS} components (adaptive)…”)
+pca = PCA(n_components=PCA_COMPONENTS, random_state=42, svd_solver=‘auto’)
+X_train_pca = pca.fit_transform(X_train_std)
+X_val_pca = pca.transform(X_val_std)
+X_test_pca = pca.transform(X_test_std)
+
+explained_variance = np.sum(pca.explained_variance_ratio_)
+print(f”   PCA explained variance: {explained_variance:.3f}”)
+
+# PCA Quality Assessment
+
+print(f”\n📊 PCA EFFECTIVENESS ANALYSIS:”)
+print(f”   Explained variance: {explained_variance:.3f}”)
+print(f”   Compression ratio: {X_train.shape[1]}/{PCA_COMPONENTS} = {X_train.shape[1]/PCA_COMPONENTS:.1f}x”)
+
+# Check top components
+
+top_components_var = np.sum(pca.explained_variance_ratio_[:50])
+print(f”   Top 50 components explain: {top_components_var:.3f} of variance”)
+
+if explained_variance < 0.85:
+print(”   📋 RECOMMENDATION: Increase PCA components or use alternative dimensionality reduction”)
+if top_components_var > 0.8:
+print(”   📋 RECOMMENDATION: Very few components needed - can use even smaller model”)
+
+# 2) Adaptive Statistical Feature Selection
+
+print(f”   Statistical feature selection ({feature_selection_strength})…”)
+
+def enhanced_statistical_selection(traces, plaintext, n_features, strength=“medium”):
+“””
+Statistical selection adapted to desired strength
+“””
+n_samples, n_points = traces.shape
+scores = np.zeros(n_points)
+feature_importance = np.zeros(n_points)
+
+```
+print(f"      Analyzing {n_points} features with {strength} selection...")
+
+for point_idx in range(n_points):
+    point_values = traces[:, point_idx]
+    
+    # Basic statistics
+    point_var = np.var(point_values)
+    point_mean = np.abs(np.mean(point_values))
+    
+    # Correlations with plaintext bytes
+    correlations = []
+    byte_range = 4 if strength == "light" else (8 if strength == "medium" else 16)
+    
+    for byte_pos in range(min(byte_range, plaintext.shape[1])):
+        pt_byte = plaintext[:, byte_pos].astype(float)
+        if len(np.unique(pt_byte)) > 1:
+            corr = abs(np.corrcoef(point_values, pt_byte)[0, 1])
+            if not np.isnan(corr):
+                correlations.append(corr)
+    
+    if correlations:
+        max_corr = np.max(correlations)
+        avg_corr = np.mean(correlations)
+        
+        if strength == "light":
+            scores[point_idx] = point_var * avg_corr
+        elif strength == "medium":
+            scores[point_idx] = point_var * (0.7 * max_corr + 0.3 * avg_corr) + 0.1 * point_mean
+        else:  # strong
+            scores[point_idx] = point_var * max_corr + 0.2 * point_mean
+            
+        feature_importance[point_idx] = max_corr
+    else:
+        scores[point_idx] = point_var
+        feature_importance[point_idx] = 0
+
+# Select the best ones
+top_indices = np.argsort(scores)[::-1][:n_features]
+
+# Analyze quality of selected features
+selected_importance = feature_importance[top_indices]
+avg_importance = np.mean(selected_importance)
+min_importance = np.min(selected_importance)
+
+print(f"      Selected features importance: avg={avg_importance:.4f}, min={min_importance:.4f}")
+if min_importance < 0.01:
+    print("      ⚠️  Some weak features selected - consider different selection strategy")
+
+return top_indices, scores, feature_importance
+```
+
+# Apply feature selection
+
+important_indices, stat_scores, feat_importance = enhanced_statistical_selection(
+X_train_pca, pt_train, FINAL_FEATURES, feature_selection_strength
+)
+
+# Apply to all sets
+
+X_train_sel = X_train_pca[:, important_indices]
+X_val_sel = X_val_pca[:, important_indices]  
+X_test_sel = X_test_pca[:, important_indices]
+
+print(f”\n✅ Feature selection completed:”)
+print(f”   Train: {X_train_sel.shape}”)
+print(f”   Val:   {X_val_sel.shape}”)
+print(f”   Test:  {X_test_sel.shape}”)
+print(f”   Method: {feature_selection_strength} statistical selection”)
+print(f”   Score range: {np.min(stat_scores):.4f} - {np.max(stat_scores):.4f}”)
+
+# Feature Selection Quality Assessment
+
+print(f”\n📊 FEATURE SELECTION QUALITY:”)
+good_features = np.sum(feat_importance[important_indices] > 0.05)
+excellent_features = np.sum(feat_importance[important_indices] > 0.1)
+print(f”   Good features (>0.05): {good_features}/{FINAL_FEATURES}”)
+print(f”   Excellent features (>0.1): {excellent_features}/{FINAL_FEATURES}”)
+
+if good_features < FINAL_FEATURES * 0.7:
+print(”   📋 RECOMMENDATION: Reduce number of features or try different selection method”)
+if excellent_features > FINAL_FEATURES * 0.5:
+print(”   📋 OPPORTUNITY: Very good features - can potentially use more complex model”)
+
+# Reshape for Conv1D: (N, L, C)
+
+X_train_sel = X_train_sel.astype(np.float32)[:, :, None]
+X_val_sel = X_val_sel.astype(np.float32)[:, :, None]
+X_test_sel = X_test_sel.astype(np.float32)[:, :, None]
+
+print(f”   Final shapes: Train {X_train_sel.shape}, Val {X_val_sel.shape}, Test {X_test_sel.shape}”)
+print(f”✅ Adaptive preprocessing done in {time.time() - tp0:.2f}s”)
+
+# =====================
+
+# MODEL SIZE RECOMMENDATIONS
+
+# =====================
+
+def recommend_model_complexity(n_samples, n_features, n_files, snr_estimate):
+“””
+Recommends model complexity based on data characteristics
+“””
+print(f”\n📋 MODEL COMPLEXITY RECOMMENDATIONS:”)
+
+```
+# Calculate complexity score
+data_complexity = (n_samples / 10000) * (n_features / 100) * (n_files / 4)
+
+print(f"   Data complexity score: {data_complexity:.2f}")
+print(f"   Based on: {n_samples:,} samples, {n_features} features, {n_files} files")
+
+if data_complexity < 0.5:
+    print("   📊 RECOMMENDATION: Simple model")
+    print("      - 2-3 conv layers, 32-64 filters max")
+    print("      - No attention or simple attention") 
+    print("      - Strong regularization (L2=1e-3)")
+    print("      - High dropout (0.4-0.5)")
+    return "simple"
+    
+elif data_complexity < 2.0:
+    print("   📊 RECOMMENDATION: Medium model (current)")
+    print("      - 3-4 conv layers, 64-96 filters")
+    print("      - Light attention")
+    print("      - Medium regularization (L2=1e-4)")
+    print("      - Medium dropout (0.2-0.3)")
+    return "medium"
+    
+else:
+    print("   📊 RECOMMENDATION: Complex model")
+    print("      - 4+ conv layers, 128+ filters")
+    print("      - Multi-head attention")
+    print("      - Light regularization (L2=1e-5)")  
+    print("      - Light dropout (0.1-0.2)")
+    print("      - Consider ResNet blocks")
+    return "complex"
+```
+
+# Get recommendation
+
+model_complexity = recommend_model_complexity(
+X_train.shape[0],
+FINAL_FEATURES,
+num_files,
+2.0  # placeholder SNR
+)
+
+# =====================
+
+# ENHANCED DATASET + ADAPTIVE AUGMENTATION
+
+# =====================
+
+def adaptive_augment_fn(x, ys, complexity=“medium”):
+“””
+Enhanced augmentation adapted to model complexity
+“””
+if complexity == “simple”:
+# Strong augmentation for simple model
+noise_std = AUG_NOISE_STD * 1.5
+scale_range = (0.8, 1.2)
+dropout_rate = 0.15
+elif complexity == “complex”:
+# Light augmentation for complex model
+noise_std = AUG_NOISE_STD * 0.7
+scale_range = (0.95, 1.05)
+dropout_rate = 0.05
+else:  # medium
+noise_std = AUG_NOISE_STD
+scale_range = (AUG_SCALE_MIN, AUG_SCALE_MAX)
+dropout_rate = 0.1
+
+```
+# Gaussian noise
+noise = tf.random.normal(tf.shape(x), stddev=noise_std, dtype=x.dtype)
+
+# Scale and shift
+scale = tf.random.uniform([], minval=scale_range[0], maxval=scale_range[1], dtype=x.dtype)
+shift = tf.random.uniform([], minval=-0.1, maxval=0.1, dtype=x.dtype)
+
+# Apply transformations
+x = (x + noise) * scale + shift
+
+# Random dropout
+dropout_mask = tf.random.uniform(tf.shape(x)) > dropout_rate
+x = tf.where(dropout_mask, x, tf.zeros_like(x))
+
+return x, ys
+```
+
+def make_dataset(X, labels, batch_size=BATCH_SIZE, shuffle=True, augment=True):
+y_list = [labels[:, i].astype(np.int32) for i in range(labels.shape[1])]
+ds = tf.data.Dataset.from_tensor_slices((X, tuple(y_list)))
+if shuffle:
+ds = ds.shuffle(buffer_size=min(10000, len(X)))
+ds = ds.batch(batch_size)
+if augment:
+# Pass model complexity to augmentation function
+aug_fn = lambda x, ys: adaptive_augment_fn(x, ys, model_complexity)
+ds = ds.map(aug_fn, num_parallel_calls=tf.data.AUTOTUNE)
+ds = ds.prefetch(tf.data.AUTOTUNE)
+return ds
+
+ds_train = make_dataset(X_train_sel, y_train, shuffle=True, augment=True)
+ds_val   = make_dataset(X_val_sel, y_val, shuffle=False, augment=False)
+print(f”✅ Adaptive datasets ready (augmentation: {model_complexity})”)
+
+# =====================
+
+# ADAPTIVE MODEL ARCHITECTURE
+
+# =====================
+
+from tensorflow.keras import layers, models
+from tensorflow.keras.regularizers import l2
+
+def build_adaptive_model(input_shape, complexity=“medium”, num_bytes=16, num_classes=256):
+“””
+Builds model adapted to recommended complexity
+“””
+inp = layers.Input(shape=input_shape)
+
+```
+print(f"   Building {complexity} complexity model...")
+
+if complexity == "simple":
+    # Simple model
+    x = layers.Conv1D(32, 7, padding='same', activation='relu', kernel_regularizer=l2(1e-3))(inp)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.3)(x)
+    x = layers.MaxPooling1D(2)(x)
+    
+    x = layers.Conv1D(48, 5, padding='same', activation='relu', kernel_regularizer=l2(1e-3))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.3)(x)
+    x = layers.GlobalAveragePooling1D()(x)
+    
+    # Simple dense layers
+    x = layers.Dense(128, activation='relu', kernel_regularizer=l2(1e-3))(x)
+    x = layers.Dropout(0.5)(x)
+    shared = layers.Dense(64, activation='relu', kernel_regularizer=l2(1e-3))(x)
+    shared = layers.Dropout(0.4)(shared)
+    
+elif complexity == "complex":
+    # Complex model
+    x = layers.Conv1D(64, 7, padding='same', activation='relu', kernel_regularizer=l2(1e-5))(inp)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.1)(x)
+    x = layers.MaxPooling1D(2)(x)
+    
+    x = layers.Conv1D(128, 5, padding='same', activation='relu', kernel_regularizer=l2(1e-5))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.1)(x)
+    x = layers.MaxPooling1D(2)(x)
+    
+    x = layers.Conv1D(192, 3, padding='same', activation='relu', kernel_regularizer=l2(1e-5))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.1)(x)
+    
+    # ResNet block
+    residual = x
+    x = layers.Conv1D(192, 3, padding='same', activation='relu', kernel_regularizer=l2(1e-5))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Add()([x, residual])
+    
+    # Multi-head attention
+    if x.shape[1] > 1:
+        attn_out = layers.MultiHeadAttention(
+            num_heads=4, key_dim=32, dropout=0.1
+        )(x, x)
+        x = layers.Add()([x, attn_out])
+        x = layers.LayerNormalization()(x)
+    
+    x = layers.GlobalAveragePooling1D()(x)
+    
+    # Complex dense layers
+    x = layers.Dense(512, activation='relu', kernel_regularizer=l2(1e-4))(x)
+    x = layers.Dropout(0.2)(x)
+    x = layers.Dense(256, activation='relu', kernel_regularizer=l2(1e-4))(x)
+    x = layers.Dropout(0.2)(x)
+    shared = layers.Dense(128, activation='relu', kernel_regularizer=l2(1e-4))(x)
+    shared = layers.Dropout(0.1)(shared)
+    
+else:  # medium (original model)
+    x = layers.Conv1D(32, 7, padding='same', activation='relu', kernel_regularizer=l2(1e-4))(inp)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.2)(x)
+    x = layers.MaxPooling1D(2)(x)
+
+    x = layers.Conv1D(64, 5, padding='same', activation='relu', kernel_regularizer=l2(1e-4))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.2)(x)
+    x = layers.MaxPooling1D(2)(x)
+
+    x = layers.Conv1D(96, 3, padding='same', activation='relu', kernel_regularizer=l2(1e-4))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.2)(x)
+    
+    # Medium attention
+    if x.shape[1] > 1:
+        attn_out = layers.MultiHeadAttention(
+            num_heads=ATTN_HEADS, key_dim=ATTN_KEY_DIM, dropout=0.2
+        )(x, x)
+        x = layers.Add()([x, attn_out])
+        x = layers.LayerNormalization()(x)
+
+    x = layers.GlobalAveragePooling1D()(x)
+
+    x = layers.Dense(256, activation='relu', kernel_regularizer=l2(1e-3))(x)
+    x = layers.Dropout(0.4)(x)
+    shared = layers.Dense(128, activation='relu', kernel_regularizer=l2(1e-3))(x)
+    shared = layers.Dropout(0.3)(shared)
+
+# Output heads (same for all complexities)
+outputs = []
+head_units = 32 if complexity == "simple" else (128 if complexity == "complex" else 64)
+head_dropout = 0.3 if complexity == "simple" else (0.1 if complexity == "complex" else 0.2)
+
+for i in range(num_bytes):
+    h = layers.Dense(head_units, activation='relu', 
+                    kernel_regularizer=l2(1e-3 if complexity == "simple" else 1e-4))(shared)
+    h = layers.Dropout(head_dropout)(h)
+    out = layers.Dense(num_classes, activation='softmax', name=f'byte_{i}',
+                      kernel_regularizer=l2(1e-4))(h)
+    outputs.append(out)
+
+return models.Model(inp, outputs)
+```
+
+print(“🔄 Building adaptive model…”)
+model = build_adaptive_model(X_train_sel.shape[1:], model_complexity)
+
+# Compile
+
+losses = [‘sparse_categorical_crossentropy’] * 16
+metrics = [‘sparse_categorical_accuracy’] * 16
+
+# Adaptive learning rate
+
+lr = LR if model_complexity == “medium” else (LR * 0.5 if model_complexity == “simple” else LR * 2)
+
+model.compile(
+optimizer=tf.keras.optimizers.Adam(lr),
+loss=losses,
+metrics=metrics
+)
+
+print(f”✅ Adaptive model compiled (complexity: {model_complexity})”)
+print(f”   Total parameters: {model.count_params():,}”)
+print(f”   Learning rate: {lr}”)
+
+# =====================
+
+# KEY RECOVERY (LOG-LIKELIHOOD) - SAME AS ORIGINAL
+
+# =====================
+
+def recover_key_loglik(prob_list, plaintext_subset, sbox):
+“””
+prob_list: list of 16 arrays, each shape (M, 256) = P(SBoxOut = v | sample)
+plaintext_subset: (M, 16) uint8
+returns: recovered key bytes (16,)
+“””
+M = plaintext_subset.shape[0]
+num_bytes = len(key_bytes)
+recovered = []
+
+```
+for b in range(num_bytes):
+    probs_b = prob_list[b]  # (M,256)
+    # accumulated log-likelihood per key candidate
+    ll = np.zeros(256, dtype=np.float64)
+    for k in range(256):
+        exp_v = sbox[plaintext_subset[:, b] ^ k]  # (M,)
+        # extract probability for each sample at the expected class
+        p = probs_b[np.arange(M), exp_v] + 1e-12  # epsilon to avoid log(0)
+        ll[k] = np.sum(np.log(p))
+    recovered.append(np.argmax(ll))
+return np.array(recovered, dtype=np.uint8)
+```
+
+# =====================
+
+# ADAPTIVE LEARNING RATE CALLBACK
+
+# =====================
+
+class AdaptiveLearningRateCallback(tf.keras.callbacks.Callback):
+def **init**(self, X_val, PT_val, true_key, subset=SUBSET_FOR_KEYCHECK, initial_lr=None):
+super().**init**()
+self.X_val = X_val
+self.PT_val = PT_val
+self.true_key = np.array(true_key).astype(np.uint8)
+self.subset = min(subset, len(X_val))
+self.initial_lr = initial_lr
+self.current_lr = initial_lr
+self.perfect_recovery_achieved = False
+self.lr_reduction_count = 0
+self.val_match_history = []
+
+```
+    print(f"🔧 Adaptive LR initialized: {self.initial_lr}")
+
+def on_epoch_end(self, epoch, logs=None):
+    # Check key recovery
+    if len(self.X_val) <= self.subset:
+        Xs, PTs = self.X_val, self.PT_val
+    else:
+        idx = np.random.choice(len(self.X_val), size=self.subset, replace=False)
+        Xs, PTs = self.X_val[idx], self.PT_val[idx]
+    
+    preds = self.model.predict(Xs, verbose=0)
+    recovered = recover_key_loglik(preds, PTs, sbox)
+    matches = int(np.sum(recovered == self.true_key))
+    
+    self.val_match_history.append(matches)
+    
+    # If we achieved 16/16 for the first time
+    if matches == 16 and not self.perfect_recovery_achieved:
+        self.perfect_recovery_achieved = True
+        # Reduce by 5x
+        new_lr = self.current_lr / 5.0
+        self.model.optimizer.learning_rate.assign(new_lr)
+        self.current_lr = new_lr
+        self.lr_reduction_count = 1
+        print(f"\n🎯 PERFECT KEY RECOVERY ACHIEVED! Reducing LR: {self.initial_lr:.2e} → {new_lr:.2e} (÷5)")
+        
+    # If we already achieved 16/16 before and continue to achieve it, reduce by half every second round
+    elif matches == 16 and self.perfect_recovery_achieved:
+        if self.lr_reduction_count > 0 and self.lr_reduction_count % 2 == 0:
+            new_lr = self.current_lr / 2.0
+            self.model.optimizer.learning_rate.assign(new_lr)
+            self.current_lr = new_lr
+            print(f"\n🔧 Perfect recovery maintained - Reducing LR: {self.current_lr*2:.2e} → {new_lr:.2e} (÷2)")
+        self.lr_reduction_count += 1
+        
+    # If perfect performance broke, don't change LR
+    elif matches < 16 and self.perfect_recovery_achieved:
+        print(f"\n⚠️  Key recovery dropped to {matches}/16 - Keeping current LR: {self.current_lr:.2e}")
+    
+    # Print status
+    current_lr = float(self.model.optimizer.learning_rate)
+    print(f"🔍 Epoch {epoch+1}: {matches}/16 bytes, LR: {current_lr:.2e}")
+    
+    if matches == 16:
+        print("   ✅ Perfect key recovery!")
+    elif matches >= 14:
+        print("   🎯 Excellent progress")
+    elif matches >= 10:
+        print("   🔄 Good progress") 
+    else:
+        print("   ⏳ Still learning...")
+```
+
+# =====================
+
+# ENHANCED CALLBACK WITH DETAILED DIAGNOSTICS
+
+# =====================
+
+class EnhancedDiagnosticsCallback(tf.keras.callbacks.Callback):
+def **init**(self, X_val, PT_val, true_key, subset=SUBSET_FOR_KEYCHECK):
+super().**init**()
+self.X_val = X_val
+self.PT_val = PT_val
+self.true_key = np.array(true_key).astype(np.uint8)
+self.subset = min(subset, len(X_val))
+self.best_val_matches = 0
+self.best_recovered = None
+self.val_match_history = []
+self.loss_history = []
+self.overfitting_warning = False
+self.learning_stalled = False
+
+```
+def on_epoch_end(self, epoch, logs=None):
+    # Record losses
+    train_loss = logs.get('loss', 0)
+    val_loss = logs.get('val_loss', 0)
+    self.loss_history.append((train_loss, val_loss))
+    
+    # Key recovery check
+    if len(self.X_val) <= self.subset:
+        Xs, PTs = self.X_val, self.PT_val
+    else:
+        idx = np.random.choice(len(self.X_val), size=self.subset, replace=False)
+        Xs, PTs = self.X_val[idx], self.PT_val[idx]
+    
+    preds = self.model.predict(Xs, verbose=0)
+    recovered = recover_key_loglik(preds, PTs, sbox)
+    matches = int(np.sum(recovered == self.true_key))
+    
+    self.val_match_history.append(matches)
+    
+    if matches > self.best_val_matches:
+        self.best_val_matches = matches
+        self.best_recovered = recovered.copy()
+    
+    # Enhanced overfitting detection
+    if epoch >= 3:
+        recent_trend = self.val_match_history[-3:]
+        loss_trend = self.loss_history[-3:]
+        
+        # Key recovery declining
+        if len(recent_trend) == 3 and recent_trend[-1] < recent_trend[0] - 2:
+            if not self.overfitting_warning:
+                print(f"\n🚨 OVERFITTING WARNING: Key recovery declining!")
+                print(f"   Recent key trend: {recent_trend}")
+                self.overfitting_warning = True
+        
+        # Loss gap analysis
+        if len(loss_trend) >= 3:
+            recent_val_losses = [x[1] for x in loss_trend]
+            recent_train_losses = [x[0] for x in loss_trend]
+            avg_gap = np.mean([v-t for t, v in loss_trend])
+            
+            if avg_gap > 1.0 and not self.overfitting_warning:
+                print(f"\n⚠️  LOSS GAP WARNING: Avg gap = {avg_gap:.3f}")
+                print("   📋 RECOMMENDATION: Increase regularization")
+    
+    # Learning stagnation detection
+    if epoch >= 5:
+        recent_matches = self.val_match_history[-5:]
+        if max(recent_matches) - min(recent_matches) <= 1:
+            if not self.learning_stalled:
+                print(f"\n🔄 LEARNING PLATEAU: Key recovery stagnant at ~{np.mean(recent_matches):.1f}")
+                print("   📋 RECOMMENDATIONS:")
+                if np.mean(recent_matches) < 8:
+                    print("      - Try different learning rate")
+                    print("      - Check feature quality")
+                    print("      - Consider ensemble methods")
+                else:
+                    print("      - Fine-tune with lower learning rate")
+                    print("      - Try different model architecture")
+                self.learning_stalled = True
+    
+    # Progress assessment  
+    print(f"\n📊 Diagnostics (epoch {epoch+1}): Best={self.best_val_matches}/16, Current={matches}/16")
+    print(f"   Loss gap: {val_loss - train_loss:.3f}")
+    
+    # Detailed progress breakdown
+    correct_bytes = []
+    for i in range(16):
+        if recovered[i] == self.true_key[i]:
+            correct_bytes.append(i)
+    
+    if len(correct_bytes) > 0:
+        print(f"   Correct bytes: {correct_bytes}")
+    
+    # Performance categorization
+    if matches >= 14:
+        print("   🎯 Excellent recovery! Ready for deployment.")
+    elif matches >= 10:
+        print("   🔄 Good progress - continue training.")
+    elif matches >= 6:
+        print("   ⏳ Moderate progress - may need architecture changes.")
+    elif matches < 5 and epoch > 10:
+        print("   🚨 Poor recovery - consider major changes:")
+        print("      - Different preprocessing")
+        print("      - Model architecture changes") 
+        print("      - Check data quality")
+```
+
+# =====================
+
+# ADAPTIVE TRAINING PARAMETERS
+
+# =====================
+
+# Adjust training parameters based on model complexity
+
+if model_complexity == “simple”:
+patience = 15  # More patience for simple model
+reduce_patience = 4
+epochs = EPOCHS + 10
+elif model_complexity == “complex”:
+patience = 7   # Less patience for complex model
+reduce_patience = 2
+epochs = EPOCHS - 10
+else:  # medium
+patience = 10
+reduce_patience = 3
+epochs = EPOCHS
+
+early = tf.keras.callbacks.EarlyStopping(
+monitor=‘val_loss’,
+patience=30,
+restore_best_weights=True,
+verbose=1
+)
+
+# Create adaptive learning rate callback
+
+adaptive_lr_cb = AdaptiveLearningRateCallback(X_val_sel, pt_val, key_bytes, subset=SUBSET_FOR_KEYCHECK, initial_lr=lr)
+key_cb = EnhancedDiagnosticsCallback(X_val_sel, pt_val, key_bytes, subset=SUBSET_FOR_KEYCHECK)
+
+print(f”\n🚀 Training with adaptive learning rate…”)
+print(f”   Model complexity: {model_complexity}”)
+print(f”   Max epochs: {epochs}”)
+print(f”   Early stopping patience: {patience}”)
+print(f”   Files loaded: {num_files}/8”)
+print(f”   Initial LR: {lr}”)
+print(f”   LR Strategy: Reduce ÷5 when 16/16 achieved, then ÷2 every 2nd perfect epoch”)
+
+# Final recommendations before training
+
+print(f”\n📋 FINAL PRE-TRAINING RECOMMENDATIONS:”)
+if num_files < 4:
+print(”   🚨 LOW DATA: Consider ensemble of 5+ different models”)
+if model_complexity == “simple” and X_train.shape[0] > 100000:
+print(”   💡 OPPORTUNITY: Large dataset with simple model - try complex model”)
+if model_complexity == “complex” and num_files < 6:
+print(”   ⚠️  RISK: Complex model with limited data - monitor overfitting closely”)
+
+t_train0 = time.time()
+history = model.fit(
+ds_train,
+validation_data=ds_val,
+epochs=epochs,
+callbacks=[early, adaptive_lr_cb, key_cb],
+verbose=1
+)
+t_train = time.time() - t_train0
+
+# =====================
+
+# FINAL ANALYSIS WITH ENHANCED DIAGNOSTICS
+
+# =====================
+
+print(”=”*60)
+print(“🔬 ENHANCED FINAL ANALYSIS”)
+print(”   (Comprehensive evaluation + recommendations)”)
+
+# Check on final test data
+
+M_final = len(X_test_sel)
+final_preds = model.predict(X_test_sel, verbose=0)
+final_recovered = recover_key_loglik(final_preds, pt_test, sbox)
+final_matches = int(np.sum(final_recovered == key_bytes))
+
+print(f”\n🎯 FINAL KEY RECOVERY: {final_matches}/16 ({final_matches/16*100:.1f}%)”)
+print(f”   Test samples: {M_final:,}”)
+print(f”   Best validation: {key_cb.best_val_matches}/16”)
+
+# Learning rate adaptation summary
+
+print(f”\n🔧 ADAPTIVE LEARNING RATE SUMMARY:”)
+print(f”   Initial LR: {adaptive_lr_cb.initial_lr:.2e}”)
+print(f”   Final LR: {adaptive_lr_cb.current_lr:.2e}”)
+print(f”   Perfect recovery achieved: {‘Yes’ if adaptive_lr_cb.perfect_recovery_achieved else ‘No’}”)
+if adaptive_lr_cb.perfect_recovery_achieved:
+print(f”   LR reductions: {adaptive_lr_cb.lr_reduction_count}”)
+print(f”   Strategy effectiveness: {‘Excellent’ if final_matches >= 15 else ‘Good’ if final_matches >= 12 else ‘Moderate’}”)
+
+# Detailed byte-by-byte analysis
+
+print(f”\n📊 DETAILED BYTE-BY-BYTE ANALYSIS:”)
+perfect_bytes = 0
+close_bytes = 0  # within 10 values
+for i in range(16):
+predicted = final_recovered[i]
+actual = int(key_bytes[i])
+diff = abs(predicted - actual)
+
+```
+if diff == 0:
+    status = "✅ PERFECT"
+    perfect_bytes += 1
+elif diff <= 10:
+    status = f"🔄 CLOSE (±{diff})"
+    close_bytes += 1
+elif diff <= 50:
+    status = f"⚠️  OFF (±{diff})"
+else:
+    status = f"❌ WRONG (±{diff})"
+
+print(f"   Byte {i:2d}: {predicted:3d} vs {actual:3d} {status}")
+```
+
+print(f”\n📈 RECOVERY QUALITY SUMMARY:”)
+print(f”   Perfect bytes: {perfect_bytes}/16 ({perfect_bytes/16*100:.1f}%)”)
+print(f”   Close bytes (±10): {close_bytes}/16 ({close_bytes/16*100:.1f}%)”)
+total_useful = perfect_bytes + close_bytes
+print(f”   Useful recovery: {total_useful}/16 ({total_useful/16*100:.1f}%)”)
+
+# Advanced overfitting analysis
+
+val_losses = history.history.get(‘val_loss’, [])
+train_losses = history.history.get(‘loss’, [])
+
+if len(val_losses) > 0 and len(train_losses) > 0:
+final_val_loss = val_losses[-1]
+final_train_loss = train_losses[-1]
+best_val_loss = min(val_losses)
+loss_gap = final_val_loss - final_train_loss
+
+```
+print(f"\n📊 COMPREHENSIVE OVERFITTING ANALYSIS:")
+print(f"   Final train loss: {final_train_loss:.4f}")
+print(f"   Final val loss:   {final_val_loss:.4f}")
+print(f"   Best val loss:    {best_val_loss:.4f}")
+print(f"   Loss gap:         {loss_gap:.4f}")
+print(f"   Val loss increase from best: {final_val_loss - best_val_loss:.4f}")
+
+if loss_gap > 2.0:
+    print("   🚨 SEVERE OVERFITTING")
+    print("   📋 URGENT ACTIONS:")
+    print("      - Increase L2 regularization by 10x")
+    print("      - Add more dropout layers")
+    print("      - Reduce model complexity")
+    print("      - Get more diverse training data")
+elif loss_gap > 0.5:
+    print("   ⚠️  MILD OVERFITTING")
+    print("   📋 SUGGESTED IMPROVEMENTS:")
+    print("      - Increase regularization by 2-3x")
+    print("      - Try ensemble methods")
+    print("      - Add more data augmentation")
+else:
+    print("   ✅ GOOD GENERALIZATION")
+```
+
+# Performance vs expectation analysis
+
+print(f”\n🎯 PERFORMANCE vs EXPECTATIONS:”)
+expected_performance = 0.9 if model_complexity == “complex” else (0.7 if model_complexity == “medium” else 0.6)
+actual_performance = final_matches / 16
+
+print(f”   Expected: {expected_performance*100:.0f}% ({expected_performance*16:.1f}/16 bytes)”)
+print(f”   Achieved: {actual_performance*100:.1f}% ({final_matches}/16 bytes)”)
+
+if actual_performance >= expected_performance:
+print(”   ✅ MEETS OR EXCEEDS EXPECTATIONS!”)
+if actual_performance > 0.9:
+print(”   🏆 EXCELLENT PERFORMANCE - Production ready!”)
+elif actual_performance >= expected_performance * 0.8:
+print(”   🔄 CLOSE TO EXPECTATIONS - Minor tuning needed”)
+else:
+print(”   ⚠️  BELOW EXPECTATIONS - Major improvements needed”)
+
+# Future directions recommendations
+
+print(f”\n📋 FUTURE DIRECTIONS BASED ON RESULTS:”)
+
+if final_matches >= 14:
+print(”   🚀 DEPLOYMENT READY:”)
+print(”      - Consider ensemble for even better results”)
+print(”      - Test on different devices/conditions”)
+print(”      - Optimize for inference speed”)
+
+elif final_matches >= 10:
+print(”   🔧 REFINEMENT PHASE:”)
+print(”      - Fine-tune hyperparameters”)
+print(”      - Try advanced architectures (ResNet, Transformer)”)
+print(”      - Implement knowledge distillation”)
+
+elif final_matches >= 6:
+print(”   🔬 RESEARCH PHASE:”)
+print(”      - Analyze feature importance more deeply”)
+print(”      - Try different preprocessing approaches”)
+print(”      - Consider domain-specific architectures”)
+
+else:
+print(”   🚨 FUNDAMENTAL ISSUES:”)
+print(”      - Check data quality and leakage points”)
+print(”      - Verify preprocessing pipeline”)
+print(”      - Consider completely different approaches”)
+
+# Adaptive LR effectiveness assessment
+
+if adaptive_lr_cb.perfect_recovery_achieved:
+if final_matches >= 15:
+print(”   🎯 ADAPTIVE LR: Highly effective - maintained excellent performance”)
+elif final_matches >= 12:
+print(”   🔄 ADAPTIVE LR: Effective - good stabilization”)
+else:
+print(”   ⚠️  ADAPTIVE LR: Limited effectiveness - consider different strategy”)
+else:
+print(”   📊 ADAPTIVE LR: Not triggered - perfect recovery never achieved”)
+print(”      - Consider more aggressive initial training”)
+print(”      - Try different model architecture”)
+print(”      - Check if more data/better features needed”)
+
+# Resource utilization summary
+
+print(f”\n⏱️  RESOURCE UTILIZATION SUMMARY:”)
+print(f”   Files processed: {num_files}/8”)
+print(f”   Training epochs: {len(history.history[‘loss’])}”)
+print(f”   Total parameters: {model.count_params():,}”)
+print(f”   Setup+Preprocess: {time.time()-t0 - t_train:.1f}s”)
+print(f”   Training time: {t_train:.1f}s”)
+print(f”   Average time per epoch: {t_train/len(history.history[‘loss’]):.1f}s”)
+
+print(”=”*60)
+print(“🏁 ENHANCED TEMPLATE ATTACK ANALYSIS COMPLETE!”)
+
+if final_matches < key_cb.best_val_matches:
+print(“⚠️  TEST PERFORMANCE < VALIDATION - Overfitting detected”)
+print(”   📋 Next steps: Stronger regularization, more data, or simpler model”)
+else:
+print(“✅ GOOD GENERALIZATION from validation to test!”)
+print(”   📋 Next steps: Production deployment or performance optimization”)
+
+print(f”\n🎉 Session complete - {final_matches}/16 key bytes recovered successfully!”)
+print(f”🔧 Adaptive LR {‘was effective’ if adaptive_lr_cb.perfect_recovery_achieved and final_matches >= 14 else ‘needs refinement’}”)
